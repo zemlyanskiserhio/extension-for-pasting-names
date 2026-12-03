@@ -6,6 +6,7 @@ const CHORDS = {
   escape: { key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 },
   selectAll: { key: "a", code: "KeyA", windowsVirtualKeyCode: 65, modifiers: 2 },
   end: { key: "End", code: "End", windowsVirtualKeyCode: 35 },
+  down: { key: "ArrowDown", code: "ArrowDown", windowsVirtualKeyCode: 40 },
 };
 
 const MODIFIERS = [

@@ -1,4 +1,5 @@
 const mailPackBtn = document.getElementById("mailPack");
+const sortBtn = document.getElementById("sortNames");
 const namesEl = document.getElementById("names");
 const pauseEl = document.getElementById("pause");
 const countEl = document.getElementById("count");
@@ -69,6 +70,24 @@ function parseNames(raw) {
     .split(/[;\n\r]+/)
     .map((part) => part.replace(/\s+/g, " ").trim())
     .filter((part) => part.length > 1);
+}
+
+const collator = new Intl.Collator(["ru", "en"], { sensitivity: "base", numeric: true });
+
+function sortNames(names) {
+  return [...names].sort((a, b) => collator.compare(a, b));
+}
+
+function sortedText(raw) {
+  const text = String(raw || "");
+  const names = parseNames(text);
+  if (names.length < 2) return text;
+  const separator = /[\n\r]/.test(text) ? "\n" : "; ";
+  return sortNames(names).join(separator);
+}
+
+function byListName(a, b) {
+  return collator.compare(a.name, b.name) || b.createdAt - a.createdAt;
 }
 
 let localStatusUntil = 0;
@@ -160,7 +179,7 @@ function sanitizeLists(raw) {
       createdAt: Number(item.createdAt) || Date.now(),
       updatedAt: Number(item.updatedAt) || Date.now(),
     }))
-    .sort((a, b) => b.createdAt - a.createdAt);
+    .sort(byListName);
 }
 
 function peopleLabel(count) {
@@ -387,6 +406,7 @@ async function saveInto(id) {
     namesEl.focus();
     return;
   }
+  namesEl.value = sortedText(namesEl.value);
   list.text = namesEl.value;
   list.meeting = currentMeeting();
   list.updatedAt = Date.now();
@@ -415,6 +435,7 @@ function commitRename(id, value) {
   }
   list.name = name;
   list.updatedAt = Date.now();
+  lists.sort(byListName);
   persistLists().catch((error) => setLocalStatus(error.message));
   setLocalStatus(`Renamed to «${name}».`);
   renderKeys();
@@ -462,7 +483,10 @@ async function createList() {
     createdAt: Date.now(),
     updatedAt: Date.now(),
   };
-  lists.unshift(list);
+  list.text = sortedText(list.text);
+  namesEl.value = list.text;
+  lists.push(list);
+  lists.sort(byListName);
   creating = false;
   openId = list.id;
   editingId = list.id;
@@ -622,6 +646,7 @@ function startPolling() {
 }
 
 async function startAdding() {
+  namesEl.value = sortedText(namesEl.value);
   const names = parseNames(namesEl.value);
   updateCount();
   if (!names.length) {
@@ -670,6 +695,15 @@ async function startAdding() {
 }
 
 startBtn.addEventListener("click", () => startAdding());
+
+sortBtn.addEventListener("click", () => {
+  const before = namesEl.value;
+  namesEl.value = sortedText(before);
+  updateCount();
+  saveDraft();
+  if (creating) syncCreate();
+  setLocalStatus(namesEl.value === before ? "Already in A–Z order." : "Names sorted A–Z.");
+});
 
 async function attachDebugger(tabId) {
   try {
@@ -787,6 +821,7 @@ fillMeet.addEventListener("click", async () => {
 });
 
 function applyPackedNames() {
+  packedNames = sortNames(packedNames);
   namesEl.value = packedNames.join("; ");
   updateCount();
   return saveDraft();
@@ -809,7 +844,7 @@ mailPackBtn.addEventListener("click", async () => {
     tabId = 0;
     const grabbed = (results || []).map((entry) => entry.result).find((result) => result?.ok && result.names?.length);
     if (grabbed) {
-      packedNames = grabbed.names;
+      packedNames = sortNames(grabbed.names);
       await storageSet({ recipientBuffer: packedNames });
       syncMailPack();
       setLocalStatus(packedNames.length === 1
@@ -946,7 +981,7 @@ pullTemplatesBtn.addEventListener("click", async () => {
     const incoming = sanitizeLists(payload.lists);
     const byId = new Map(lists.map((list) => [list.id, list]));
     for (const list of incoming) byId.set(list.id, list);
-    lists = [...byId.values()].sort((a, b) => b.createdAt - a.createdAt);
+    lists = [...byId.values()].sort(byListName);
     await persistLists();
     if (payload.meeting) applyListMeeting(payload.meeting);
     setMenuOpen(true);

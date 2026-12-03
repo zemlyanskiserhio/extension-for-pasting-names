@@ -18,24 +18,6 @@
 
   const bus = window.__owaBulkAdd;
 
-  function isEditable(el) {
-    if (!el || !el.isConnected || el.disabled || el.readOnly) return false;
-    const tag = el.tagName;
-    if (tag === "TEXTAREA") return true;
-    if (tag === "INPUT") {
-      const type = (el.getAttribute("type") || "text").toLowerCase();
-      return !["button", "submit", "checkbox", "radio", "file", "hidden"].includes(type);
-    }
-    return !!el.isContentEditable;
-  }
-
-  if (!bus.cursorWatch) {
-    bus.cursorWatch = true;
-    document.addEventListener("focusin", (event) => {
-      if (isEditable(event.target)) bus.lastEditable = event.target;
-    }, true);
-  }
-
   function norm(value) {
     return String(value || "")
       .toLowerCase()
@@ -48,6 +30,23 @@
 
   function tokensOf(name) {
     return norm(name).split(" ").filter((token) => token.length >= 2);
+  }
+
+  function nameVariants(name) {
+    const parts = String(name || "").trim().split(/\s+/).filter(Boolean);
+    const variants = [{ text: parts.join(" "), label: "" }];
+    if (parts.length >= 2) {
+      const [surname, given] = parts;
+      if (parts.length >= 3) variants.push({ text: `${surname} ${given}`, label: "without the patronymic" });
+      variants.push({ text: `${given} ${surname}`, label: "first name first, no patronymic" });
+    }
+    const seen = new Set();
+    return variants.filter((variant) => {
+      const key = norm(variant.text);
+      if (!variant.text || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
   }
 
   function nameHits(text, name) {
@@ -112,24 +111,90 @@
     return input?.closest('[autoid="_rw_0"]') || input?.closest('[autoid="_mcp_9"]') || null;
   }
 
+  function chipUnresolved(el) {
+    const shell = el.closest("._rw_l") || el.querySelector("._rw_l") || el;
+    const title = `${shell.getAttribute("title") || ""} ${el.getAttribute("title") || ""}`;
+    if (/неверно|incorrect|unresolved|не найден|couldn.?t find|not found/i.test(title)) return true;
+    return shell.classList.contains("owa-color-neutral-red") || !!shell.querySelector(".owa-color-neutral-red");
+  }
+
   function composeChips(input) {
     const well = composeWell(input);
     if (!well) return [];
-    return [...well.querySelectorAll('[autoid="_pe_b"], [autoid="_pe_o"], [autoid="_pe_i"]')].filter((el) => {
+    const chips = [...well.querySelectorAll("span._rw_v")].filter((el) => {
+      if (!isVisible(el) || el.contains(input) || el.querySelector("input, textarea")) return false;
+      return !el.closest('._fp_H, ._fp_7, [ispopup="1"]');
+    });
+    if (chips.length) return chips;
+    return [...well.querySelectorAll('[autoid="_pe_d"], [autoid="_pe_b"], [autoid="_pe_o"], [autoid="_pe_i"]')].filter((el) => {
       if (!isVisible(el) || el.contains(input)) return false;
       return !el.closest('._fp_H, ._fp_7, [ispopup="1"]');
     });
   }
 
-  function wellShowsName(input, name) {
-    const well = composeWell(input);
-    if (!well) return false;
-    return [...well.querySelectorAll("span, div")].some((el) => {
-      if (!isVisible(el) || el.contains(input)) return false;
-      if (el.closest('._fp_H, ._fp_7, [ispopup="1"]')) return false;
-      const text = cleanRecipient(ownText(el));
-      return text && isGoodMatch(text, name);
+  function liveInput(fallback) {
+    return findAddPeopleInput() || fallback;
+  }
+
+  function chipMatchesName(chip, name) {
+    const a = tokensOf(chip.textContent);
+    const b = tokensOf(name);
+    if (!a.length || !b.length) return false;
+    return a.every((token) => b.includes(token)) || b.every((token) => a.includes(token));
+  }
+
+  async function removeChip(input, chip) {
+    const button = [...chip.querySelectorAll("button")].find((item) => {
+      const label = `${item.getAttribute("aria-label") || ""} ${item.getAttribute("title") || ""}`;
+      return /удал|remove/i.test(label);
     });
+    if (!button) return false;
+    const before = composeChips(liveInput(input)).length;
+    await realClick(button);
+    const deadline = Date.now() + 1200;
+    while (Date.now() < deadline && composeChips(liveInput(input)).length >= before) await sleep(80);
+    return composeChips(liveInput(input)).length < before;
+  }
+
+  async function removeUnresolvedSame(input, name) {
+    for (let guard = 0; guard < 6; guard += 1) {
+      const field = liveInput(input);
+      const chip = composeChips(field).find((el) => chipUnresolved(el) && chipMatchesName(el, name));
+      if (!chip) return;
+      if (!(await removeChip(field, chip))) return;
+    }
+  }
+
+  function unresolvedTexts(input) {
+    return composeChips(input).filter(chipUnresolved).map((chip) => norm(chip.textContent));
+  }
+
+  async function dropNewUnresolved(input, baseline) {
+    for (let guard = 0; guard < 8; guard += 1) {
+      const field = liveInput(input);
+      const keep = new Map();
+      for (const text of baseline) keep.set(text, (keep.get(text) || 0) + 1);
+      const fresh = composeChips(field).filter(chipUnresolved).find((chip) => {
+        const text = norm(chip.textContent);
+        const left = keep.get(text) || 0;
+        if (left > 0) {
+          keep.set(text, left - 1);
+          return false;
+        }
+        return true;
+      });
+      if (!fresh) return;
+      if (!(await removeChip(field, fresh))) return;
+    }
+  }
+
+  async function settle() {
+    const deadline = Date.now() + 1500;
+    while (Date.now() < deadline) {
+      const field = findAddPeopleInput();
+      if (field && !(field.value || "").trim() && !collectSuggestions(field).length) return;
+      await sleep(100);
+    }
   }
 
   function listedCount() {
@@ -172,11 +237,15 @@
     return removed;
   }
 
+  function resolvedChip(input, name) {
+    return composeChips(input).some((chip) => !chipUnresolved(chip) && isGoodMatch(chip.textContent, name));
+  }
+
   function alreadyListed(name) {
     const input = findAddPeopleInput();
     if (input && isMailField(input)) {
       if (fieldHasName(input, name)) return false;
-      return composeChips(input).some((chip) => isGoodMatch(chip.textContent, name)) || wellShowsName(input, name);
+      return resolvedChip(input, name);
     }
     return attendeeRows().some((row) => isGoodMatch(row.textContent, name));
   }
@@ -221,11 +290,70 @@
     };
   }
 
+  function scrollParent(el) {
+    for (let node = el.parentElement; node && node !== document.documentElement; node = node.parentElement) {
+      const overflow = getComputedStyle(node).overflowY;
+      if (/(auto|scroll)/.test(overflow) && node.scrollHeight > node.clientHeight + 4) return node;
+    }
+    return document.scrollingElement || document.documentElement;
+  }
+
+  // The balloon opens below the field. When the recipient list has grown and the
+  // field sits near the bottom of the window, scroll up so there is room for it.
+  function makeRoomBelow(input, need) {
+    const wanted = need || 400;
+    const rect = input.getBoundingClientRect();
+    const over = rect.bottom + wanted - window.innerHeight;
+    if (over <= 0) return false;
+    const spare = Math.max(0, rect.top - 90);
+    const delta = Math.min(over, spare);
+    if (delta <= 1) return false;
+    const parent = scrollParent(input);
+    const before = parent.scrollTop;
+    parent.scrollTop = before + delta;
+    return parent.scrollTop !== before;
+  }
+
+  function findDirectorySearch(input) {
+    const wording = /поиск в каталоге|search (the )?directory/i;
+    const rect = input.getBoundingClientRect();
+    const found = [...document.querySelectorAll("div, span, a, button, li")].filter((el) => {
+      if (!isVisible(el) || !nearInput(el, input)) return false;
+      const text = (el.textContent || "").replace(/\s+/g, " ").trim();
+      if (!wording.test(text) || text.length > 120) return false;
+      return ![...el.children].some((child) => wording.test(child.textContent || ""));
+    });
+    found.sort((a, b) => {
+      const da = Math.abs(a.getBoundingClientRect().top - rect.bottom);
+      const db = Math.abs(b.getBoundingClientRect().top - rect.bottom);
+      return da - db;
+    });
+    return found[0] || null;
+  }
+
+  async function focusField(input) {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      await realClick(input);
+      await sleep(50);
+      if (document.activeElement === input) return true;
+      input.focus();
+      if (document.activeElement === input) return true;
+    }
+    return document.activeElement === input;
+  }
+
   async function realClick(el) {
-    el.scrollIntoView({ block: "nearest", inline: "nearest" });
-    await sleep(40);
-    const point = pointOf(el);
-    await keys("owa-keys.click", point);
+    const host = document.getElementById("owa-bulk-add-host");
+    const previous = host ? host.style.visibility : "";
+    if (host) host.style.visibility = "hidden";
+    try {
+      el.scrollIntoView({ block: "nearest", inline: "nearest" });
+      await sleep(40);
+      const point = pointOf(el);
+      await keys("owa-keys.click", point);
+    } finally {
+      if (host) host.style.visibility = previous;
+    }
   }
 
   function caretToEnd(input) {
@@ -262,52 +390,127 @@
     }
   }
 
-  async function prepareField(input) {
-    await realClick(input);
-    await sleep(70);
-    await keys("owa-keys.chord", { name: "escape" });
-    await sleep(40);
-    await realClick(input);
-    await sleep(70);
-    for (let attempt = 0; attempt < 3 && input.value; attempt += 1) {
-      if (bus.abort) return;
-      await replaceField(input, "");
-    }
-    let guard = 0;
-    while (input.value && guard < 80) {
-      if (bus.abort) return;
-      const before = input.value;
-      caretToEnd(input);
+  async function clearTyped(start) {
+    for (let pass = 0; pass < 3; pass += 1) {
+      let guard = 0;
+      while ((liveInput(start).value || "") && guard < 80) {
+        if (bus.abort) return;
+        const field = liveInput(start);
+        if (document.activeElement !== field) await focusField(field);
+        if (document.activeElement !== field) break;
+        const before = field.value;
+        caretToEnd(field);
+        await keys("owa-keys.chord", { name: "backspace" });
+        const after = await waitForField(field, (value) => value.length < before.length, 220);
+        if (after.length >= before.length) break;
+        guard += 1;
+      }
+      if (!(liveInput(start).value || "")) return;
+      const field = liveInput(start);
+      await focusField(field);
+      if (document.activeElement !== field) return;
+      caretToEnd(field);
+      await keys("owa-keys.chord", { name: "selectAll" });
+      await sleep(40);
       await keys("owa-keys.chord", { name: "backspace" });
-      await sleep(25);
-      const removed = before.length - (input.value || "").length;
-      if (removed !== 1) break;
-      guard += 1;
+      await sleep(120);
     }
   }
 
-  async function pasteName(input, text) {
-    const head = withoutLast(text);
-    const last = Array.from(text).pop() || "";
-    await keys("owa-keys.paste", { text });
-    let landed = await waitForField(input, (value) => value.trim() === text, 400);
-    if (landed.trim() !== text) {
-      await replaceField(input, text);
-      landed = input.value || "";
+  async function prepareField(start) {
+    let input = liveInput(start);
+    await focusField(input);
+    await sleep(60);
+    if (collectSuggestions(input).length) {
+      await keys("owa-keys.chord", { name: "escape" });
+      await sleep(60);
+      input = liveInput(input);
+      await focusField(input);
+      await sleep(60);
     }
+    if (isMailField(input)) {
+      await clearTyped(input);
+      return;
+    }
+    for (let attempt = 0; attempt < 3 && liveInput(input).value; attempt += 1) {
+      if (bus.abort) return;
+      await replaceField(liveInput(input), "");
+    }
+    await clearTyped(input);
+  }
+
+  async function waitForBalloon(start, timeoutMs) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (bus.abort) return false;
+      if (collectSuggestions(liveInput(start)).length) return true;
+      await sleep(80);
+    }
+    return false;
+  }
+
+  // Always: type the first letter, wait for the balloon, pause. Then the rest:
+  //   mode "paste": the whole rest in one go
+  //   mode "tail":  the rest except its last two letters pasted, those two typed
+  async function pasteName(start, text, mode) {
+    const chars = Array.from(text);
+    let input = liveInput(start);
+    if (!(await focusField(input))) return false;
+    if ((input.value || "").trim()) return false;
+    if (makeRoomBelow(input)) await sleep(160);
     caretToEnd(input);
-    await keys("owa-keys.chord", { name: "end" });
-    await sleep(20);
+
+    await keys("owa-keys.char", { char: chars[0] });
+    const typedFirst = await waitForField(input, (value) => value.length > 0, 500);
+    if (!typedFirst) return false;
+    let shown = await waitForBalloon(input, 1500);
+    if (!shown) {
+      input = liveInput(input);
+      if (makeRoomBelow(input, 520)) {
+        await sleep(200);
+        shown = await waitForBalloon(input, 1200);
+      }
+    }
+    await sleep(350);
+
+    const rest = chars.slice(1);
+    if (!rest.length) return true;
+    const tailLength = mode === "tail" ? Math.min(2, rest.length) : 0;
+    const head = rest.slice(0, rest.length - tailLength).join("");
+    const typedTail = rest.slice(rest.length - tailLength);
+
+    if (head) {
+      const expected = chars[0] + head;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        input = liveInput(input);
+        if (document.activeElement !== input && !(await focusField(input))) return false;
+        caretToEnd(input);
+        const before = input.value || "";
+        await keys("owa-keys.paste", { text: head });
+        const landed = await waitForField(input, (value) => value.trim() === expected, 700);
+        if (landed.trim() === expected) break;
+        if (landed !== before || attempt === 1) return false;
+      }
+    }
+    for (const char of typedTail) {
+      input = liveInput(input);
+      if (document.activeElement !== input && !(await focusField(input))) return false;
+      caretToEnd(input);
+      await keys("owa-keys.char", { char });
+      await sleep(90);
+    }
+    return true;
+  }
+
+  async function nudgeLastChar(start) {
+    const input = liveInput(start);
+    const last = Array.from(input.value || "").pop();
+    if (!last || document.activeElement !== input) return;
     caretToEnd(input);
-    const before = input.value || "";
     await keys("owa-keys.chord", { name: "backspace" });
-    const after = await waitForField(input, (value) => value !== before, 250);
-    if (after !== head) await replaceField(input, head);
-    if (!last) return;
+    await sleep(90);
     caretToEnd(input);
     await keys("owa-keys.char", { char: last });
-    const typed = await waitForField(input, (value) => value === text, 250);
-    if (typed === head) await keys("owa-keys.char", { char: last });
   }
 
   function rowText(el) {
@@ -327,9 +530,11 @@
     if (!input || !el) return true;
     const box = el.getBoundingClientRect();
     const field = input.getBoundingClientRect();
-    const below = box.bottom >= field.top - 8 && box.top <= field.bottom + 480;
-    const aligned = Math.abs(box.left + box.width / 2 - (field.left + field.width / 2)) < 420;
-    return below && aligned;
+    const well = (composeWell(input) || input).getBoundingClientRect();
+    if (box.width < 40 || box.height < 16) return false;
+    const vertical = box.bottom >= field.top - 560 && box.top <= field.bottom + 560;
+    const horizontal = box.right >= well.left - 80 && box.left <= well.right + 80;
+    return vertical && horizontal;
   }
 
   function isCalendarNoise(text) {
@@ -370,10 +575,17 @@
     return rows;
   }
 
+  function labelText(el) {
+    const own = ownText(el);
+    if (own) return own;
+    const text = (el.textContent || "").replace(/\s+/g, " ").trim();
+    return text.length <= 48 ? text : "";
+  }
+
   function findPeoplePopup(input) {
-    const header = /^(предлагаемые контакты|suggested contacts|suggestions)$/i;
+    const header = /предлагаемые контакты|suggested contacts|^suggestions$|другие предложения/i;
     const labels = [...document.querySelectorAll("div, span, label, p, strong")].filter((el) => {
-      return isVisible(el) && header.test(ownText(el)) && nearInput(el, input);
+      return isVisible(el) && header.test(labelText(el)) && nearInput(el, input);
     });
     if (!labels.length) return null;
     let node = labels[0];
@@ -382,7 +594,7 @@
       node = node.parentElement;
       if (!isVisible(node)) break;
       const text = node.innerText || "";
-      if (text.length > 1800) break;
+      if (text.length > 2500) break;
       if (emailCount(text) >= 1 && nearInput(node, input)) best = node;
       if (emailCount(text) >= 2) break;
     }
@@ -396,7 +608,7 @@
       const floating = style.position === "absolute" || style.position === "fixed" || el.getAttribute("ispopup") === "1";
       if (!floating) return false;
       const text = el.innerText || "";
-      return /@/.test(text) && text.length < 1800 && !isCalendarNoise(text);
+      return /@/.test(text) && text.length < 2500 && !isCalendarNoise(text);
     });
     menus.sort((a, b) => {
       const ar = a.getBoundingClientRect();
@@ -406,10 +618,32 @@
     return menus[0] || null;
   }
 
+  function menuFromInput(input) {
+    const id = input?.getAttribute("aria-controls") || input?.getAttribute("aria-owns") || "";
+    const node = id ? document.getElementById(id) : null;
+    return node && isVisible(node) ? node : null;
+  }
+
+  function fieldPopup(input) {
+    const host = input?.closest(".findControlWrapper")?.querySelector("._fp_H");
+    if (!host || !isVisible(host)) return null;
+    const text = (host.innerText || "").replace(/\s+/g, " ").trim();
+    return text.length > 2 ? host : null;
+  }
+
+  function popupRoot(input) {
+    return fieldPopup(input) || menuFromInput(input) || findPeoplePopup(input) || findPositionedPeopleMenu(input);
+  }
+
   function collectSuggestions(input) {
-    const popup = findPeoplePopup(input) || findPositionedPeopleMenu(input);
+    const popup = popupRoot(input);
     if (!popup) return [];
-    return contactRows(popup);
+    const rows = contactRows(popup);
+    if (rows.length) return rows;
+    return [...popup.querySelectorAll('[role="option"]')].filter(isVisible).map((el) => ({
+      el,
+      text: rowText(el),
+    })).filter((row) => row.text && !isCalendarNoise(row.text));
   }
 
   function fieldHasName(input, name) {
@@ -418,41 +652,172 @@
     return !!surname && value.includes(surname);
   }
 
-  async function waitForSuggestion(name, input, timeoutMs) {
-    const deadline = Date.now() + timeoutMs;
+  // Directory results do not always show an email, so look for the name itself.
+  function looseSuggestions(input, name) {
+    const popup = popupRoot(input);
+    if (!popup) return [];
+    const rows = [...popup.querySelectorAll("div, li, button, a, span")]
+      .filter((el) => isVisible(el) && !el.closest('span._rw_v, [autoid="_cm_g"], #owa-bulk-add-host'))
+      .map((el) => ({ el, text: rowText(el) }))
+      .filter((row) => row.text && row.text.length <= 220 && !isCalendarNoise(row.text) && isGoodMatch(row.text, name));
+    return rows.filter((row) => !rows.some((other) => other !== row && row.el.contains(other.el)));
+  }
+
+  function rankedSuggestions(input, name) {
+    const rank = (rows) => rows
+      .map((item, index) => ({ ...item, index, hits: nameHits(item.text, name) }))
+      .filter((item) => isGoodMatch(item.text, name))
+      .sort((a, b) => b.hits - a.hits || a.index - b.index);
+    const strict = rank(collectSuggestions(input));
+    return strict.length ? strict : rank(looseSuggestions(input, name));
+  }
+
+  // Resolves on the next change anywhere on the page, or after ms. Lets us react to a
+  // balloon that only blinks for a moment instead of polling past it.
+  function nextChange(ms) {
+    return new Promise((resolve) => {
+      let finished = false;
+      const observer = new MutationObserver(() => finish());
+      const timer = setTimeout(() => finish(), ms);
+      function finish() {
+        if (finished) return;
+        finished = true;
+        observer.disconnect();
+        clearTimeout(timer);
+        resolve();
+      }
+      observer.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        characterData: true,
+      });
+    });
+  }
+
+  function hasUnresolved(input, name) {
+    return composeChips(input).some((chip) => chipUnresolved(chip) && chipMatchesName(chip, name));
+  }
+
+  async function waitForSuggestion(name, start, timeoutMs) {
+    const startedAt = Date.now();
+    let deadline = startedAt + timeoutMs;
+    let emptySince = 0;
+    let nudged = false;
+    let directoryClicked = false;
     while (Date.now() < deadline) {
       if (bus.abort) return null;
+      const input = liveInput(start);
+      if (hasUnresolved(input, name)) return null;
       if (fieldHasName(input, name)) {
-        const ranked = collectSuggestions(input)
-          .map((item, index) => ({ ...item, index, hits: nameHits(item.text, name) }))
-          .filter((item) => isGoodMatch(item.text, name))
-          .sort((a, b) => b.hits - a.hits || a.index - b.index);
+        emptySince = 0;
+        const ranked = rankedSuggestions(input, name);
         if (ranked.length) return ranked[0];
+        if (!directoryClicked) {
+          const link = findDirectorySearch(input);
+          if (link) {
+            directoryClicked = true;
+            log(`Clicking «Поиск в каталоге»: ${name}`);
+            await realClick(link);
+            deadline = Math.max(deadline, Date.now() + 4500);
+            await nextChange(400);
+            continue;
+          }
+        }
+        if (!nudged && !directoryClicked && Date.now() - startedAt > 1500) {
+          nudged = true;
+          await nudgeLastChar(input);
+        }
+      } else if (!emptySince) {
+        emptySince = Date.now();
+      } else if (Date.now() - emptySince > 700) {
+        return null;
       }
-      await sleep(140);
+      await nextChange(100);
+      await sleep(20);
     }
-    return null;
+    return rankedSuggestions(liveInput(start), name)[0] || null;
   }
 
   async function waitUntilAdded(before, name, ms) {
     const deadline = Date.now() + ms;
     while (Date.now() < deadline) {
       if (bus.abort) return false;
-      if (listedCount() > before || alreadyListed(name)) return true;
+      if (alreadyListed(name)) return true;
       await sleep(80);
     }
-    return listedCount() > before || alreadyListed(name);
+    return alreadyListed(name) || (!isMailField(findAddPeopleInput()) && listedCount() > before);
+  }
+
+  function highlightedIndex(rows, input) {
+    const activeId = input?.getAttribute("aria-activedescendant") || "";
+    const active = activeId ? document.getElementById(activeId) : null;
+    return rows.findIndex((row) => {
+      if (active && (row.el === active || row.el.contains(active))) return true;
+      if (row.el.getAttribute("aria-selected") === "true") return true;
+      return !!row.el.querySelector('[aria-selected="true"]');
+    });
+  }
+
+  function bestSuggestionIndex(rows, name) {
+    return rows
+      .map((row, index) => ({ index, hits: nameHits(row.text, name) }))
+      .filter((row) => isGoodMatch(rows[row.index].text, name))
+      .sort((a, b) => b.hits - a.hits || a.index - b.index)[0]?.index ?? -1;
+  }
+
+  async function highlightSuggestion(input, name) {
+    input.focus();
+    await sleep(40);
+    let stuck = -2;
+    for (let step = 0; step < 6; step += 1) {
+      const rows = collectSuggestions(input);
+      const want = bestSuggestionIndex(rows, name);
+      if (want < 0) return false;
+      const have = highlightedIndex(rows, input);
+      if (have === want) return true;
+      if (have < 0) return false;
+      if (step > 0 && have === stuck) return false;
+      stuck = have;
+      await keys("owa-keys.chord", { name: "down" });
+      await sleep(70);
+    }
+    const rows = collectSuggestions(input);
+    return highlightedIndex(rows, input) === bestSuggestionIndex(rows, name);
   }
 
   async function chooseSuggestion(item, input, before, name) {
-    await realClick(item.el);
-    if (await waitUntilAdded(before, name, 1600)) return true;
-    const rows = collectSuggestions(input);
-    if (rows[0]?.el === item.el) {
-      await realClick(input);
+    if (isMailField(input) && await highlightSuggestion(input, name)) {
+      await keys("owa-keys.chord", { name: "enter" });
+      if (await waitUntilAdded(before, name, 1800)) return true;
+      if (hasUnresolved(liveInput(input), name)) {
+        await removeUnresolvedSame(input, name);
+        return false;
+      }
+    }
+    // The balloon re-renders while results arrive, so look again and click again.
+    let clicked = false;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      if (bus.abort) return false;
+      const rows = rankedSuggestions(liveInput(input), name);
+      if (!rows.length) {
+        await nextChange(150);
+        continue;
+      }
+      clicked = true;
+      await realClick(rows[0].el);
+      if (await waitUntilAdded(before, name, attempt === 0 ? 1600 : 1200)) return true;
+    }
+    if (!clicked && item?.el?.isConnected) {
+      await realClick(item.el);
+      if (await waitUntilAdded(before, name, 1200)) return true;
+    }
+    if (!isMailField(input)) {
+      await realClick(liveInput(input));
       await keys("owa-keys.chord", { name: "enter" });
       if (await waitUntilAdded(before, name, 1200)) return true;
     }
+    if (isMailField(input)) await removeUnresolvedSame(input, name);
     return false;
   }
 
@@ -546,7 +911,7 @@
     if (host) return host;
     host = document.createElement("div");
     host.id = "owa-bulk-add-host";
-    host.style.cssText = "position:fixed;z-index:2147483647;right:16px;bottom:16px;width:340px;";
+    host.style.cssText = "position:fixed;z-index:2147483647;left:16px;bottom:16px;width:340px;";
     const shadow = host.attachShadow({ mode: "open" });
     shadow.innerHTML = `
       <style>
@@ -570,6 +935,77 @@
     });
     document.documentElement.appendChild(host);
     return host;
+  }
+
+  async function resetField(start, baseline, mail) {
+    if (mail) await dropNewUnresolved(liveInput(start), baseline);
+    await prepareField(liveInput(start));
+    if (mail) await dropNewUnresolved(liveInput(start), baseline);
+    await settle();
+  }
+
+  async function attemptAdd(typed, options) {
+    const first = findAddPeopleInput();
+    if (!first) return { status: "lost" };
+    const mail = isMailField(first);
+    const baseline = mail ? unresolvedTexts(first) : [];
+
+    await settle();
+    if (mail) await removeUnresolvedSame(first, typed);
+    await prepareField(liveInput(first));
+    if (bus.abort) return { status: "abort" };
+
+    // Every way starts with the first letter and a wait for the balloon.
+    // Way 1 pastes the rest at once. Way 2 pastes all but the last two letters and types those.
+    let landed = false;
+    let item = null;
+    for (const mode of ["paste", "tail"]) {
+      if (mode === "tail") {
+        await resetField(first, baseline, mail);
+        if (bus.abort) return { status: "abort" };
+        await sleep(350);
+      }
+      landed = await pasteName(liveInput(first), typed, mode);
+      item = landed ? await waitForSuggestion(typed, first, 3000) : null;
+      if (item || bus.abort) break;
+    }
+
+    if (!item && !bus.abort && mail && options?.surnameOnly) {
+      await resetField(first, baseline, mail);
+      if (bus.abort) return { status: "abort" };
+      const surname = String(typed || "").trim().split(/\s+/)[0] || "";
+      if (surname && surname !== String(typed).trim()) {
+        await sleep(350);
+        if (await pasteName(liveInput(first), surname, "tail")) {
+          item = await waitForSuggestion(typed, first, 2800);
+        }
+      }
+    }
+    if (bus.abort) return { status: "abort" };
+
+    if (!item) {
+      const field = liveInput(first);
+      const shown = (field.value || "").trim();
+      const detail = !landed
+        ? "could not type into the field"
+        : !fieldHasName(field, typed)
+          ? `paste did not land, field shows “${shown || "empty"}”`
+          : collectSuggestions(field).length
+            ? "no match"
+            : "no people menu";
+      await resetField(first, baseline, mail);
+      return { status: "miss", detail };
+    }
+
+    const added = await chooseSuggestion(item, liveInput(first), listedCount(), typed);
+    if (added) {
+      if (mail) await dropNewUnresolved(liveInput(first), baseline);
+      if ((liveInput(first).value || "").trim()) await prepareField(liveInput(first));
+      await settle();
+      return { status: "added" };
+    }
+    await resetField(first, baseline, mail);
+    return { status: "miss", detail: "suggestion did not stick" };
   }
 
   async function runPass(list, pauseMs, label) {
@@ -596,88 +1032,46 @@
         renderPanel();
         continue;
       }
-
-      renderPanel();
-      await prepareField(input);
-      if (bus.abort) {
-        bus.state.message = "Stopped";
-        return { failed: bus.state.failed.slice(), skipped: bus.state.skipped.slice(), reason: "stopped" };
-      }
-      await pasteName(input, name);
-
-      bus.state.message = `${label}, waiting`;
-      renderPanel();
-      const item = await waitForSuggestion(name, input, 7000);
-      if (bus.abort) {
-        bus.state.message = "Stopped";
-        return { failed: bus.state.failed.slice(), skipped: bus.state.skipped.slice(), reason: "stopped" };
-      }
-      if (!item) {
-        const typed = input.value.trim();
-        const seen = collectSuggestions(input).map((entry) => entry.text).slice(0, 3);
-        bus.state.failed.push(name);
-        if (!fieldHasName(input, name)) {
-          log(`Failed, paste did not land: ${name}. Field shows “${typed || "empty"}”.`, "bad");
-        } else if (seen.length) {
-          log(`Failed, no match: ${name}. Saw: ${seen.join(" | ")}`, "bad");
-        } else {
-          log(`Failed, no people menu: ${name}.`, "bad");
+      const variants = nameVariants(name);
+      let addedAs = "";
+      let detail = "no people menu";
+      for (let attempt = 0; attempt < variants.length; attempt += 1) {
+        const typed = variants[attempt].text;
+        bus.state.name = attempt === 0 ? name : typed;
+        bus.state.message = attempt === 0 ? `${label}, waiting` : `${label}, ${variants[attempt].label}`;
+        if (attempt > 0) {
+          log(`Trying ${variants[attempt].label}: ${typed}`);
+          await sleep(Math.max(350, Math.min(pauseMs, 1200)));
         }
-        await prepareField(input);
-        await sleep(pauseMs);
-        continue;
+        renderPanel();
+        const result = await attemptAdd(typed, { surnameOnly: attempt === 0 });
+        if (result.status === "lost") {
+          bus.state.failed.push(name);
+          bus.state.message = "Field lost";
+          log("The people field disappeared.", "bad");
+          return { failed: bus.state.failed.slice(), skipped: bus.state.skipped.slice(), reason: "lost" };
+        }
+        if (result.status === "abort") {
+          bus.state.message = "Stopped";
+          return { failed: bus.state.failed.slice(), skipped: bus.state.skipped.slice(), reason: "stopped" };
+        }
+        if (result.status === "added") {
+          addedAs = typed;
+          break;
+        }
+        detail = result.detail || detail;
       }
-
-      bus.state.message = `${label}, clicking`;
-      renderPanel();
-      const before = listedCount();
-      const added = await chooseSuggestion(item, input, before, name);
-      if (added) {
+      if (addedAs) {
         bus.state.added.push(name);
-        log(`Added: ${name}`, "ok");
+        log(addedAs === name ? `Added: ${name}` : `Added: ${name} as ${addedAs}`, "ok");
       } else {
         bus.state.failed.push(name);
-        log(`Failed, suggestion did not stick: ${name}`, "bad");
-        await prepareField(input);
+        log(`Failed, ${detail}: ${name}`, "bad");
       }
       renderPanel();
       await sleep(pauseMs);
     }
     return { failed: bus.state.failed.slice(), skipped: bus.state.skipped.slice(), reason: "done" };
-  }
-
-  function cursorTarget() {
-    const field = (el) => isEditable(el) && (el.tagName === "INPUT" || el.tagName === "TEXTAREA");
-    if (field(document.activeElement)) return document.activeElement;
-    if (field(bus.lastEditable)) return bus.lastEditable;
-    return findComposeToInput();
-  }
-
-  function onMailScreen() {
-    const where = `${location.pathname}${location.hash}`;
-    if (/\/mail/i.test(where)) return true;
-    return !!findComposeToInput();
-  }
-
-  async function pasteIntoMailTo(names) {
-    const input = cursorTarget();
-    bus.state.current = names.length;
-    bus.state.total = names.length;
-    bus.state.name = "";
-    if (!input) {
-      bus.state.failed = names.slice();
-      bus.state.message = "No cursor";
-      log("Click in «Кому» first, then press Add one by one.", "bad");
-      renderPanel();
-      return;
-    }
-    bus.state.message = "Pasting where the cursor is";
-    renderPanel();
-    input.focus();
-    await keys("owa-keys.paste", { text: names.join("; ") });
-    bus.state.added = names.slice();
-    log(`Pasted ${names.length} where the cursor was.`, "ok");
-    renderPanel();
   }
 
   async function run(names, options) {
@@ -699,10 +1093,6 @@
 
     try {
       await keys("owa-keys.attach");
-      if (onMailScreen()) {
-        await pasteIntoMailTo(names);
-        return;
-      }
       log("Pasting each name, then the last letter.");
       const first = await runPass(names, pauseMs, "Adding");
       const again = [...first.failed, ...first.skipped];
