@@ -1287,13 +1287,35 @@
     }
   }
 
+  function meetingPeople() {
+    const names = [];
+    const push = (text) => {
+      const name = cleanRecipient(text);
+      if (name.length > 1 && !names.includes(name)) names.push(name);
+    };
+    for (const row of document.querySelectorAll('[autoid="_cm_g"]')) {
+      const label = row.querySelector('[autoid="_pe_o"]');
+      if (label && isVisible(label)) push(label.textContent);
+    }
+    if (!names.length) return names;
+    for (const card of document.querySelectorAll('[autoid="_pe_n"]')) {
+      if (card.closest('[autoid="_cm_g"]')) continue;
+      const role = (card.querySelector('[autoid="_pe_p"]')?.textContent || "").trim();
+      const label = card.querySelector('[autoid="_pe_o"]');
+      if (label && isVisible(label) && /организатор|organizer/i.test(role)) push(label.textContent);
+    }
+    return names;
+  }
+
   window.__owaGrabRecipients = async () => {
+    const meeting = meetingPeople();
+    if (meeting.length) return { ok: true, names: meeting, source: "meeting" };
     const message = openedMessage();
     if (!message) return { ok: false, reason: "no-mail" };
     await expandRecipients(message);
     const names = recipientNames(message);
     if (!names.length) return { ok: false, reason: "no-recipients" };
-    return { ok: true, names };
+    return { ok: true, names, source: "mail" };
   };
 
   window.__owaBulkAddStart = (names, options) => {

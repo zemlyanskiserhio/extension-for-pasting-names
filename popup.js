@@ -829,40 +829,31 @@ function applyPackedNames() {
 
 mailPackBtn.addEventListener("click", async () => {
   setBusy(true);
-  setLocalStatus("Reading the open email…");
+  setLocalStatus("Reading the people on this page…");
   let tabId = 0;
   try {
     const tab = await activeTab();
     tabId = tab.id;
-    await attachDebugger(tab.id);
     await inject(tab.id);
     const results = await callPage(tab.id, () => {
       const grab = window.__owaGrabRecipients;
       return grab ? grab() : { ok: false, reason: "not-loaded" };
     });
-    await detachDebugger(tabId);
-    tabId = 0;
     const grabbed = (results || []).map((entry) => entry.result).find((result) => result?.ok && result.names?.length);
     if (grabbed) {
       packedNames = sortNames(grabbed.names);
       await storageSet({ recipientBuffer: packedNames });
       syncMailPack();
+      await applyPackedNames();
+      const where = grabbed.source === "meeting" ? "meeting" : "email";
       setLocalStatus(packedNames.length === 1
-        ? "Packed 1 recipient. Open the meeting and press this again."
-        : `Packed ${packedNames.length} recipients. Open the meeting and press this again.`);
+        ? `Copied 1 person from the ${where}.`
+        : `Copied ${packedNames.length} people from the ${where}.`);
       setBusy(false);
       return;
     }
-    if (!packedNames.length) {
-      setLocalStatus("Open an email first. The recipient list is in its header.");
-      setBusy(false);
-      return;
-    }
-    await applyPackedNames();
-    setLocalStatus(packedNames.length === 1
-      ? "Pasted 1 recipient. Adding them."
-      : `Pasted ${packedNames.length} recipients. Adding them.`);
-    await startAdding();
+    setLocalStatus("Open an email or a meeting first. People are listed in the header or under «Участники».");
+    setBusy(false);
   } catch (error) {
     if (tabId) await detachDebugger(tabId);
     setLocalStatus(error instanceof Error ? error.message : "Could not read the email.");
