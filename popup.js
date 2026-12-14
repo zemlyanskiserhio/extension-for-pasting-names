@@ -822,7 +822,7 @@ fillMeet.addEventListener("click", async () => {
 
 function applyPackedNames() {
   packedNames = sortNames(packedNames);
-  namesEl.value = packedNames.join("; ");
+  namesEl.value = packedNames.join("\n");
   updateCount();
   return saveDraft();
 }
@@ -839,20 +839,24 @@ mailPackBtn.addEventListener("click", async () => {
       const grab = window.__owaGrabRecipients;
       return grab ? grab() : { ok: false, reason: "not-loaded" };
     });
-    const grabbed = (results || []).map((entry) => entry.result).find((result) => result?.ok && result.names?.length);
+    const resultsList = (results || []).map((entry) => entry.result).filter(Boolean);
+    const grabbed = resultsList.find((result) => result.ok && result.names?.length);
     if (grabbed) {
       packedNames = sortNames(grabbed.names);
       await storageSet({ recipientBuffer: packedNames });
       syncMailPack();
       await applyPackedNames();
       const where = grabbed.source === "meeting" ? "meeting" : "email";
-      setLocalStatus(packedNames.length === 1
+      const aside = grabbed.skippedSelf ? " Your name was left out." : "";
+      setLocalStatus((packedNames.length === 1
         ? `Copied 1 person from the ${where}.`
-        : `Copied ${packedNames.length} people from the ${where}.`);
+        : `Copied ${packedNames.length} people from the ${where}.`) + aside);
       setBusy(false);
       return;
     }
-    setLocalStatus("Open an email or a meeting first. People are listed in the header or under «Участники».");
+    setLocalStatus(resultsList.some((result) => result.reason === "only-self")
+      ? "Only your name was on the page, so the list stayed empty."
+      : "Open an email or a meeting first. People are listed in the header or under «Участники».");
     setBusy(false);
   } catch (error) {
     if (tabId) await detachDebugger(tabId);

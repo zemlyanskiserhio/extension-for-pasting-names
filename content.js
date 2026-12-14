@@ -1244,6 +1244,21 @@
     return String(text || "").replace(/\s+/g, " ").replace(/[;,\s]+$/g, "").trim();
   }
 
+  function isSelf(name) {
+    const tokens = String(name || "").toLowerCase().split(/\s+/);
+    return tokens.includes("землянский") && tokens.includes("сергей");
+  }
+
+  function dropSelf(names) {
+    const kept = [];
+    let skippedSelf = false;
+    for (const name of names) {
+      if (isSelf(name)) skippedSelf = true;
+      else kept.push(name);
+    }
+    return { names: kept, skippedSelf };
+  }
+
   function recipientNames(root) {
     const wells = [...root.querySelectorAll("[id], [aria-label]")].filter((el) => {
       if (el.id === "ItemHeader.ToContainer" || el.id === "ItemHeader.CcContainer") return true;
@@ -1309,13 +1324,19 @@
 
   window.__owaGrabRecipients = async () => {
     const meeting = meetingPeople();
-    if (meeting.length) return { ok: true, names: meeting, source: "meeting" };
+    if (meeting.length) {
+      const kept = dropSelf(meeting);
+      if (!kept.names.length) return { ok: false, reason: "only-self" };
+      return { ok: true, names: kept.names, source: "meeting", skippedSelf: kept.skippedSelf };
+    }
     const message = openedMessage();
     if (!message) return { ok: false, reason: "no-mail" };
     await expandRecipients(message);
     const names = recipientNames(message);
     if (!names.length) return { ok: false, reason: "no-recipients" };
-    return { ok: true, names, source: "mail" };
+    const kept = dropSelf(names);
+    if (!kept.names.length) return { ok: false, reason: "only-self" };
+    return { ok: true, names: kept.names, source: "mail", skippedSelf: kept.skippedSelf };
   };
 
   window.__owaBulkAddStart = (names, options) => {
