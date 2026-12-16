@@ -1228,16 +1228,61 @@
     }
   };
 
-  function openedMessage() {
-    const panes = [...document.querySelectorAll('[role="region"]')].filter((el) => {
-      return /панель чтения|reading pane/i.test(el.getAttribute("aria-label") || "");
+  function readingPane() {
+    const panes = [...document.querySelectorAll('[role="region"], ._rp_k')].filter((el) => {
+      return /панель чтения|reading pane/i.test(el.getAttribute("aria-label") || "") || el.classList.contains("_rp_k");
     });
-    const root = panes.find(isVisible) || document.querySelector("._rp_k") || document.body;
-    const expanded = [...root.querySelectorAll(
-      '[aria-label="Развернутое содержимое сообщения"], [aria-label="Expanded message content"], [aria-label="Expanded message contents"]'
-    )].find(isVisible);
-    if (expanded) return expanded;
-    return [...root.querySelectorAll('[aria-selected="true"]')].find(isVisible) || null;
+    return panes.find(isVisible) || null;
+  }
+
+  function messageMarkers(root) {
+    if (!root?.querySelectorAll) return [];
+    return [...root.querySelectorAll("[aria-label]")].filter((el) => {
+      const label = el.getAttribute("aria-label") || "";
+      return /^(свернутое содержимое сообщения|развернутое содержимое сообщения|collapsed message content|expanded message content)/i.test(label);
+    });
+  }
+
+  function tightRoot(start, pane, countIn) {
+    let node = start;
+    let best = start;
+    while (node && node !== pane) {
+      const count = countIn(node);
+      if (count >= 1 && count <= 2) best = node;
+      if (count > 2) break;
+      node = node.parentElement;
+    }
+    return best;
+  }
+
+  function conversationItems(pane) {
+    const items = [];
+    const seen = new Set();
+    for (const marker of messageMarkers(pane)) {
+      const item = tightRoot(marker, pane, (node) => messageMarkers(node).length);
+      if (!item || seen.has(item)) continue;
+      seen.add(item);
+      items.push(item);
+    }
+    return items;
+  }
+
+  function withHeader(item) {
+    if (!item) return item;
+    if (recipientNames(item).length) return item;
+    const prev = item.previousElementSibling;
+    if (prev && !messageMarkers(prev).length && recipientNames(prev).length) return prev;
+    const parent = item.parentElement;
+    if (parent && messageMarkers(parent).length <= 2 && recipientNames(parent).length) return parent;
+    return item;
+  }
+
+  function expandMessageButton(item) {
+    return [...item.querySelectorAll("button")].find((button) => {
+      if (!isVisible(button)) return false;
+      const label = `${button.getAttribute("aria-label") || ""} ${button.getAttribute("title") || ""}`.trim();
+      return /^(развернуть|expand)\b/i.test(label) && !/беседу|conversation|все|all/i.test(label);
+    }) || null;
   }
 
   function cleanRecipient(text) {
@@ -1265,11 +1310,22 @@
       return /^(получатели|recipients)\b/i.test(el.getAttribute("aria-label") || "");
     });
     const names = [];
-    for (const well of wells) {
-      for (const chip of well.querySelectorAll('[autoid="_pe_b"]')) {
-        const name = cleanRecipient(chip.textContent);
-        if (name.length > 1 && !names.includes(name)) names.push(name);
+    const push = (text) => {
+      const name = cleanRecipient(String(text || "").replace(/\s+и еще\s+\d+.*$/i, "").replace(/\s+and\s+\d+\s+more.*$/i, ""));
+      if (name.length > 1 && !/^(кому|копия|to|cc|получатели|recipients)$/i.test(name) && !names.includes(name)) {
+        names.push(name);
       }
+    };
+    for (const well of wells) {
+      const precise = [...well.querySelectorAll('[autoid="_pe_o"]')];
+      const chips = precise.length ? precise : [...well.querySelectorAll('[autoid="_pe_b"]')];
+      if (chips.length) {
+        for (const chip of chips) push(chip.textContent);
+        continue;
+      }
+      const raw = well.getAttribute("aria-label") || well.textContent || "";
+      const body = raw.replace(/^(получатели|recipients|кому|копия|to|cc)\s*[:：-]?\s*/i, "");
+      for (const part of body.split(/[;\n\r]+/)) push(part);
     }
     return names;
   }
@@ -1278,7 +1334,7 @@
     return [...root.querySelectorAll("button")].find((button) => {
       if (!isVisible(button)) return false;
       const label = `${button.getAttribute("aria-label") || ""} ${button.getAttribute("title") || ""}`;
-      return /другие получатели|more recipients/i.test(label) || /(^|\s)(больше|more)(\s|$)/i.test(label);
+      return /другие получатели|more recipients|показать получател|show recipients|список получател/i.test(label);
     }) || null;
   }
 
@@ -1322,14 +1378,41 @@
     return names;
   }
 
-  window.__owaGrabRecipients = async () => {
-    const meeting = meetingPeople();
-    if (meeting.length) {
-      const kept = dropSelf(meeting);
-      if (!kept.names.length) return { ok: false, reason: "only-self" };
-      return { ok: true, names: kept.names, source: "meeting", skippedSelf: kept.skippedSelf };
+  async function topMailItem(pane) {
+    let items = conversationItems(pane);
+    let item = items[0] || null;
+    if (item && !recipientNames(item).length) {
+      const button = expandMessageButton(item);
+      if (button) {
+        button.click();
+        const deadline = Date.now() + 1500;
+        while (Date.now() < deadline) {
+          items = conversationItems(pane);
+          item = items[0] || item;
+          if (recipientNames(item).length) break;
+          await sleep(80);
+        }
+      }
     }
-    const message = openedMessage();
+    items = conversationItems(pane);
+    if (items[0]) return withHeader(items[0]);
+    const well = [...pane.querySelectorAll("[id]")].find((el) => {
+      return el.id === "ItemHeader.ToContainer" || el.id === "ItemHeader.CcContainer";
+    });
+    if (well) {
+      return withHeader(tightRoot(well, pane, (node) => {
+        return [...node.querySelectorAll("[id]")].filter((el) => {
+          return el.id === "ItemHeader.ToContainer" || el.id === "ItemHeader.CcContainer";
+        }).length;
+      }));
+    }
+    return withHeader(item);
+  }
+
+  async function grabTopMail() {
+    const pane = readingPane();
+    if (!pane) return { ok: false, reason: "no-mail" };
+    const message = await topMailItem(pane);
     if (!message) return { ok: false, reason: "no-mail" };
     await expandRecipients(message);
     const names = recipientNames(message);
@@ -1337,6 +1420,18 @@
     const kept = dropSelf(names);
     if (!kept.names.length) return { ok: false, reason: "only-self" };
     return { ok: true, names: kept.names, source: "mail", skippedSelf: kept.skippedSelf };
+  }
+
+  window.__owaGrabRecipients = async () => {
+    const pane = readingPane();
+    if (pane) return grabTopMail();
+    const meeting = meetingPeople();
+    if (meeting.length) {
+      const kept = dropSelf(meeting);
+      if (!kept.names.length) return { ok: false, reason: "only-self" };
+      return { ok: true, names: kept.names, source: "meeting", skippedSelf: kept.skippedSelf };
+    }
+    return { ok: false, reason: "no-mail" };
   };
 
   window.__owaBulkAddStart = (names, options) => {
