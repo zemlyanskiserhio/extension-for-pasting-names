@@ -79,11 +79,9 @@ function sortNames(names) {
 }
 
 function sortedText(raw) {
-  const text = String(raw || "");
-  const names = parseNames(text);
-  if (names.length < 2) return text;
-  const separator = /[\n\r]/.test(text) ? "\n" : "; ";
-  return sortNames(names).join(separator);
+  const names = parseNames(raw);
+  if (names.length < 2) return String(raw || "");
+  return sortNames(names).join("\n");
 }
 
 function byListName(a, b) {
